@@ -11,3 +11,5 @@ data/uci/
 # Java compiled files
 *.class
 *.jar
+
+BaoCao/*
