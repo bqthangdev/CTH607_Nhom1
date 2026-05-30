@@ -144,10 +144,7 @@ jar cf reduce-side-join.jar ReduceSideJoin*.class
 hdfs dfs -rm -r -f /join-demo/out/reduce-side-large
 
 # Chạy
-hadoop jar reduce-side-join.jar ReduceSideJoin \
-  /join-demo/large/customers \
-  /join-demo/large/orders \
-  /join-demo/out/reduce-side-large
+hadoop jar reduce-side-join.jar ReduceSideJoin /join-demo/large/customers /join-demo/large/orders /join-demo/out/reduce-side-large
 
 # Xem kết quả
 hdfs dfs -cat /join-demo/out/reduce-side-large/part-r-00000 | head -20
@@ -167,10 +164,7 @@ jar cf broadcast-join.jar BroadcastJoin*.class
 hdfs dfs -rm -r -f /join-demo/out/broadcast-large
 
 # Chạy (arg[0] là đường dẫn đến FILE customers, không phải thư mục)
-hadoop jar broadcast-join.jar BroadcastJoin \
-  /join-demo/large/customers/customers.csv \
-  /join-demo/large/orders \
-  /join-demo/out/broadcast-large
+hadoop jar broadcast-join.jar BroadcastJoin /join-demo/large/customers/customers.csv /join-demo/large/orders /join-demo/out/broadcast-large
 
 hdfs dfs -cat /join-demo/out/broadcast-large/part-m-00000 | head -20
 ```
@@ -189,11 +183,7 @@ jar cf semi-join.jar SemiJoin*.class
 hdfs dfs -rm -r -f /join-demo/temp/semi-large /join-demo/out/semi-large
 
 # Chạy (4 tham số: customers, orders, temp_dir, output_dir)
-hadoop jar semi-join.jar SemiJoin \
-  /join-demo/large/customers \
-  /join-demo/large/orders \
-  /join-demo/temp/semi-large \
-  /join-demo/out/semi-large
+hadoop jar semi-join.jar SemiJoin /join-demo/large/customers /join-demo/large/orders /join-demo/temp/semi-large /join-demo/out/semi-large
 
 hdfs dfs -cat /join-demo/out/semi-large/part-r-00000 | head -20
 ```
