@@ -2,36 +2,40 @@
 
 ## 1) Mục tiêu tài liệu
 Tài liệu này tập trung vào các thuật toán join thường gặp trong ngữ cảnh Big Data và cách hiện thực bằng Hadoop MapReduce, gồm:
-- Reduce-side Join (trọng tâm cài đặt).
-- Map-side Join (tham khảo để so sánh).
-- Broadcast/Replicated Join (trường hợp một bảng nhỏ).
+- **Reduce-side Join** (trọng tâm cài đặt — file `ReduceSideJoin.java`).
+- **Broadcast/Replicated Join** (một bảng nhỏ — file `BroadcastJoin.java`).
+- **Semi-join** (lọc trước khi join — file `SemiJoin.java`).
 
-Ngôn ngữ mã sample: Java (Hadoop MapReduce API).
+Ngôn ngữ mã: Java (Hadoop MapReduce API, không dùng Maven).
 
 ---
 
-## 2) Mô hình dữ liệu mẫu
-Ta có 2 tập dữ liệu CSV:
-- users.csv: user_id,name,city
-- orders.csv: order_id,user_id,amount
+## 2) Mô hình dữ liệu (UCI Online Retail II)
+Dự án dùng 2 bảng CSV được tách ra từ bộ dữ liệu **UCI Online Retail II**
+bằng `PrepareOnlineRetail.java`:
 
-Mục tiêu join theo user_id để tạo bản ghi kết quả:
-- order_id,user_id,name,city,amount
+| File | Schema | Ghi chú |
+|---|---|---|
+| `customers.csv` | `cust_id,country` | Mỗi khách hàng một dòng (đã dedup) |
+| `orders.csv` | `invoice_id,cust_id,stock_code,quantity,price,invoice_date` | Mỗi dòng là một giao dịch |
+
+**Join key**: `cust_id`  
+**Kết quả mong đợi**: `invoice_id,cust_id,country,stock_code,quantity,price,invoice_date`
 
 Ví dụ đầu vào:
 
 ```csv
-# users.csv
-u1,An,HN
-u2,Binh,HCM
-u3,Chi,DN
+# customers.csv
+CUST00000001,United Kingdom
+CUST00000002,Germany
+CUST00000003,France
 ```
 
 ```csv
 # orders.csv
-o101,u1,120.5
-o102,u1,85.0
-o103,u2,200.0
+536365,CUST00000001,85123A,6,2.55,2010-12-01
+536366,CUST00000002,22633,6,3.39,2010-12-01
+536367,CUST00000001,84879,32,1.69,2010-12-01
 ```
 
 ---
@@ -39,269 +43,211 @@ o103,u2,200.0
 ## 3) Thuật toán 1: Reduce-side Join
 
 ### 3.1 Ý tưởng
-- Mapper của mỗi nguồn dữ liệu emit key là user_id.
-- Value mang tag nguồn dữ liệu (U cho users, O cho orders).
+- Mapper của mỗi nguồn dữ liệu emit key là `cust_id`.
+- Value mang **tag** nguồn: `"C|"` cho customers, `"O|"` cho orders.
 - Hadoop shuffle/sort gom cùng key về 1 reducer.
-- Reducer ghép bản ghi users và orders theo key.
+- Reducer tách tag, ghép bản ghi customers và orders theo key.
 
 ### 3.2 Mã giả
 ```text
-map_users(line):
-  user_id, name, city = parse(line)
-  emit(user_id, "U|" + name + "|" + city)
+map_customers(line):
+  cust_id, country = parse(line)            # 2 trường
+  emit(cust_id, "C|" + country)
 
 map_orders(line):
-  order_id, user_id, amount = parse(line)
-  emit(user_id, "O|" + order_id + "|" + amount)
+  invoice_id, cust_id, stock_code,
+    quantity, price, date = parse(line)     # 6 trường
+  emit(cust_id, "O|" + invoice_id + "|" + stock_code
+                     + "|" + quantity + "|" + price + "|" + date)
 
-reduce(user_id, values):
-  user_records = []
-  order_records = []
+reduce(cust_id, values):
+  customers = []   # lưu country
+  orders    = []   # lưu invoice_id|stock_code|quantity|price|date
 
   for v in values:
-    if v startsWith "U|":
-      user_records.add(v)
-    else if v startsWith "O|":
-      order_records.add(v)
+    if v startsWith "C|" → customers.add(v[2:])
+    if v startsWith "O|" → orders.add(v[2:])
 
-  for u in user_records:
-    for o in order_records:
-      emit(joined_record(user_id, u, o))
+  for c in customers:
+    country = c
+    for o in orders:
+      invoice_id, stock_code, quantity, price, date = split(o, "|")
+      emit(invoice_id + "," + cust_id + "," + country + ","
+           + stock_code + "," + quantity + "," + price + "," + date)
 ```
 
-### 3.3 Độ phức tạp (mức trung bình)
-- Map: O(|U| + |O|)
-- Shuffle/Sort: chi phí lớn, phụ thuộc dữ liệu phát sinh trung gian và partition.
-- Reduce: O(sum_k |U_k| * |O_k|)
+### 3.3 Độ phức tạp
+- **Map**: $O(|C| + |O|)$ — đọc toàn bộ 2 bảng
+- **Shuffle/Sort**: chi phí lớn nhất; tỉ lệ với tổng dữ liệu trung gian
+- **Reduce**: $O\!\left(\sum_k |C_k| \cdot |O_k|\right)$ — tích Cartesian theo từng key
 
-### 3.4 Mã sample Java (rút gọn nhưng chạy được)
-```java
-package org.example.join;
+### 3.4 Cài đặt thực tế (ReduceSideJoin.java)
+Xem file `ReduceSideJoin.java`. Các điểm cài đặt quan trọng:
 
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
+| Điểm | Chi tiết |
+|---|---|
+| **MultipleInputs** | Gán `CustomerMapper` cho `customers/`, `OrderMapper` cho `orders/` |
+| **Tag** | `CUSTOMER_TAG = "C"`, `ORDER_TAG = "O"`, separator `'\|'` |
+| **CustomerMapper** | Đọc 2 trường: `cust_id, country`; emit `(cust_id, "C|country")` |
+| **OrderMapper** | Đọc 6 trường; emit `(cust_id, "O|invoice_id|stock_code|quantity|price|date")` |
+| **JoinReducer** | Tách theo tag; output: `invoice_id,cust_id,country,stock_code,quantity,price,date` |
+| **Timing** | In thời gian chạy job ra stderr |
 
-import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.Path;
-import org.apache.hadoop.io.LongWritable;
-import org.apache.hadoop.io.Text;
-import org.apache.hadoop.mapreduce.Job;
-import org.apache.hadoop.mapreduce.Mapper;
-import org.apache.hadoop.mapreduce.Reducer;
-import org.apache.hadoop.mapreduce.lib.input.FileInputFormat;
-import org.apache.hadoop.mapreduce.lib.input.MultipleInputs;
-import org.apache.hadoop.mapreduce.lib.input.TextInputFormat;
-import org.apache.hadoop.mapreduce.lib.output.FileOutputFormat;
-
-public class ReduceSideJoinJob {
-
-    public static class UsersMapper extends Mapper<LongWritable, Text, Text, Text> {
-        private final Text outKey = new Text();
-        private final Text outVal = new Text();
-
-        @Override
-        protected void map(LongWritable key, Text value, Context context) throws IOException, InterruptedException {
-            String[] p = value.toString().split(",");
-            if (p.length != 3) return;
-            String userId = p[0].trim();
-            String name = p[1].trim();
-            String city = p[2].trim();
-            outKey.set(userId);
-            outVal.set("U|" + name + "|" + city);
-            context.write(outKey, outVal);
-        }
-    }
-
-    public static class OrdersMapper extends Mapper<LongWritable, Text, Text, Text> {
-        private final Text outKey = new Text();
-        private final Text outVal = new Text();
-
-        @Override
-        protected void map(LongWritable key, Text value, Context context) throws IOException, InterruptedException {
-            String[] p = value.toString().split(",");
-            if (p.length != 3) return;
-            String orderId = p[0].trim();
-            String userId = p[1].trim();
-            String amount = p[2].trim();
-            outKey.set(userId);
-            outVal.set("O|" + orderId + "|" + amount);
-            context.write(outKey, outVal);
-        }
-    }
-
-    public static class JoinReducer extends Reducer<Text, Text, Text, Text> {
-        private final Text outVal = new Text();
-
-        @Override
-        protected void reduce(Text key, Iterable<Text> values, Context context) throws IOException, InterruptedException {
-            List<String> users = new ArrayList<>();
-            List<String> orders = new ArrayList<>();
-
-            for (Text v : values) {
-                String s = v.toString();
-                if (s.startsWith("U|")) {
-                    users.add(s.substring(2));
-                } else if (s.startsWith("O|")) {
-                    orders.add(s.substring(2));
-                }
-            }
-
-            for (String u : users) {
-                String[] up = u.split("\\|");
-                if (up.length != 2) continue;
-                String name = up[0];
-                String city = up[1];
-
-                for (String o : orders) {
-                    String[] op = o.split("\\|");
-                    if (op.length != 2) continue;
-                    String orderId = op[0];
-                    String amount = op[1];
-                    outVal.set(orderId + "," + key.toString() + "," + name + "," + city + "," + amount);
-                    context.write(key, outVal);
-                }
-            }
-        }
-    }
-
-    public static void main(String[] args) throws Exception {
-        if (args.length != 3) {
-            System.err.println("Usage: ReduceSideJoinJob <users_input> <orders_input> <output>");
-            System.exit(2);
-        }
-
-        Configuration conf = new Configuration();
-        Job job = Job.getInstance(conf, "reduce-side-join-users-orders");
-        job.setJarByClass(ReduceSideJoinJob.class);
-
-        MultipleInputs.addInputPath(job, new Path(args[0]), TextInputFormat.class, UsersMapper.class);
-        MultipleInputs.addInputPath(job, new Path(args[1]), TextInputFormat.class, OrdersMapper.class);
-
-        job.setReducerClass(JoinReducer.class);
-        job.setMapOutputKeyClass(Text.class);
-        job.setMapOutputValueClass(Text.class);
-        job.setOutputKeyClass(Text.class);
-        job.setOutputValueClass(Text.class);
-
-        FileOutputFormat.setOutputPath(job, new Path(args[2]));
-
-        System.exit(job.waitForCompletion(true) ? 0 : 1);
-    }
-}
-```
-
-### 3.5 Cách chạy chi tiết trên Hadoop
-Lưu ý: các lệnh dưới đây là mẫu chuẩn CLI Hadoop, bạn cần điều chỉnh đường dẫn theo máy.
-
-1. Chuẩn bị thư mục và dữ liệu
+### 3.5 Cách chạy
 ```bash
-mkdir -p input
-cat > input/users.csv << 'EOF'
-u1,An,HN
-u2,Binh,HCM
-u3,Chi,DN
-EOF
+# Biên dịch
+hadoop com.sun.tools.javac.Main ReduceSideJoin.java
+jar cf reduce-join.jar ReduceSideJoin*.class
 
-cat > input/orders.csv << 'EOF'
-o101,u1,120.5
-o102,u1,85.0
-o103,u2,200.0
-EOF
-```
+# Upload dữ liệu (nếu dùng dataset UCI đã chuẩn bị)
+hdfs dfs -mkdir -p /join-demo/customers /join-demo/orders
+hdfs dfs -put customers/part-r-00000 /join-demo/customers/
+hdfs dfs -put orders/part-m-00000    /join-demo/orders/
 
-2. Build JAR (Maven)
-```bash
-mvn -q -DskipTests clean package
-```
+# Chạy job
+hadoop jar reduce-join.jar ReduceSideJoin \
+    /join-demo/customers \
+    /join-demo/orders \
+    /join-demo/out/reduce-side
 
-3. Nạp dữ liệu lên HDFS
-```bash
-hdfs dfs -mkdir -p /tmp/join-demo/users
-hdfs dfs -mkdir -p /tmp/join-demo/orders
-hdfs dfs -put -f input/users.csv /tmp/join-demo/users/
-hdfs dfs -put -f input/orders.csv /tmp/join-demo/orders/
-```
-
-4. Chạy job
-```bash
-hdfs dfs -rm -r -f /tmp/join-demo/out
-hadoop jar target/your-app.jar org.example.join.ReduceSideJoinJob \
-  /tmp/join-demo/users /tmp/join-demo/orders /tmp/join-demo/out
-```
-
-5. Kiểm tra output
-```bash
-hdfs dfs -cat /tmp/join-demo/out/part-r-00000
-```
-
-Kỳ vọng kết quả:
-```text
-u1 o101,u1,An,HN,120.5
-u1 o102,u1,An,HN,85.0
-u2 o103,u2,Binh,HCM,200.0
+# Kiểm tra kết quả
+hdfs dfs -cat /join-demo/out/reduce-side/part-r-00000 | head -5
 ```
 
 ---
 
-## 4) Thuật toán 2: Map-side Join (tham khảo)
+## 4) Thuật toán 2: Semi-join
 
-### 4.1 Khi nào dùng
-- Hai tập dữ liệu đã được partition/sort tương thích theo cùng key.
-- Mục tiêu giảm chi phí shuffle ở reducer.
+### 4.1 Ý tưởng
+Semi-join giảm lượng dữ liệu shuffle bằng cách **lọc bảng lớn trước khi join**:
+- **Job 1** — Trích xuất tập hợp các `cust_id` duy nhất từ bảng orders (key extraction).
+- **Job 2** — Phân phối danh sách key đó qua Distributed Cache; mỗi mapper orders chỉ emit bản ghi có key thuộc tập hợp trên; sau đó thực hiện Reduce-side Join như bình thường.
 
 ### 4.2 Mã giả
 ```text
-map_join(record_from_R_or_S):
-  read co-partitioned + sorted splits
-  merge-like join directly in mapper
-  emit(joined_record)
+# Job 1: Key extraction
+map_orders(line):
+  cust_id = parse_cust_id(line)
+  emit(cust_id, NullWritable)
+
+reduce_dedup(cust_id, _):
+  emit(cust_id)              # danh sách key_list
+
+# Job 2: Filtered reduce-side join
+setup_order_mapper():
+  load key_list from Distributed Cache into HashSet validKeys
+
+map_customers(line):
+  cust_id, country = parse(line)
+  if cust_id in validKeys:
+    emit(cust_id, "C|" + country)
+
+map_orders(line):
+  invoice_id, cust_id, ... = parse(line)
+  if cust_id in validKeys:           # lọc sớm
+    emit(cust_id, "O|" + invoice_id + "|" + ...)
+
+reduce(cust_id, values):
+  # giống Reduce-side Join
 ```
 
-### 4.3 Nhận xét
-- Nhanh hơn reduce-side join khi điều kiện tiền xử lý thỏa mãn.
-- Khó chuẩn bị dữ liệu hơn trong demo lớp.
+### 4.3 Khi nào dùng
+- Bảng orders rất lớn nhưng chỉ một **phần nhỏ** cust_id có khớp với customers.
+- Muốn giảm chi phí shuffle so với Reduce-side Join thuần túy.
+- Bảng customers không quá nhỏ để dùng Broadcast Join.
+
+### 4.4 Cài đặt thực tế (SemiJoin.java)
+Xem file `SemiJoin.java`. Các điểm cài đặt quan trọng:
+
+| Điểm | Chi tiết |
+|---|---|
+| **2 job tuần tự** | `job1.waitForCompletion(true)` trước khi khởi động job2 |
+| **Job 1 output** | `setNumReduceTasks(1)` → single file `part-r-00000` |
+| **Distributed Cache** | `job2.addCacheFile(tempPath + "/part-r-00000")` |
+| **HashSet filter** | `FilteredOrderMapper.setup()` nạp validKeys từ cache |
+| **Args** | 4 tham số: `<customers> <orders> <temp_dir> <output_dir>` |
+
+### 4.5 Cách chạy
+```bash
+hadoop com.sun.tools.javac.Main SemiJoin.java
+jar cf semi-join.jar SemiJoin*.class
+
+hadoop jar semi-join.jar SemiJoin \
+    /join-demo/customers \
+    /join-demo/orders \
+    /join-demo/temp/semi \
+    /join-demo/out/semi-join
+
+hdfs dfs -cat /join-demo/out/semi-join/part-r-00000 | head -5
+```
 
 ---
 
-## 5) Thuật toán 3: Broadcast/Replicated Join (tham khảo)
+## 5) Thuật toán 3: Broadcast/Replicated Join
 
 ### 5.1 Khi nào dùng
-- Một bảng rất nhỏ (dimension table), bảng còn lại lớn.
-- Bảng nhỏ có thể phân phối tới mapper qua Distributed Cache.
+- Bảng `customers` đủ nhỏ để nạp vào RAM của mỗi mapper (thường < vài GB).
+- Muốn loại bỏ hoàn toàn shuffle và reducer.
 
 ### 5.2 Mã giả
 ```text
 setup_mapper():
-  load small_table into memory hash map
+  # Nạp toàn bộ bảng nhỏ vào HashMap
+  for line in customers_from_cache:
+    cust_id, country = parse(line)
+    customerMap[cust_id] = country
 
-map(large_record):
-  key = join_key(large_record)
-  if key in hash map:
-    emit(joined_record)
+map(orders_record):
+  invoice_id, cust_id, stock_code, quantity, price, date = parse(line)
+  if cust_id in customerMap:
+    country = customerMap[cust_id]     # O(1) lookup
+    emit(NullWritable, invoice_id + "," + cust_id + "," + country
+                      + "," + stock_code + "," + quantity + "," + price + "," + date)
 ```
 
-### 5.3 Nhận xét
-- Tránh được reduce cho thao tác join chính.
-- Bị giới hạn bởi kích thước bảng nhỏ và RAM mapper.
+### 5.3 Cài đặt thực tế (BroadcastJoin.java)
+Xem file `BroadcastJoin.java`. Các điểm cài đặt quan trọng:
+
+| Điểm | Chi tiết |
+|---|---|
+| **Map-only** | `setNumReduceTasks(0)` — không có reducer |
+| **Distributed Cache** | `job.addCacheFile(new URI(customersFilePath))` |
+| **HashMap** | `Map<String, String> customerMap` — cust_id → country |
+| **Output key** | `NullWritable` (không có key, chỉ có value) |
+| **Lưu ý** | `args[0]` phải là path đến **FILE** (không phải thư mục) |
+
+### 5.4 Cách chạy
+```bash
+hadoop com.sun.tools.javac.Main BroadcastJoin.java
+jar cf broadcast-join.jar BroadcastJoin*.class
+
+# Lưu ý: truyền path đến FILE customers (không phải thư mục)
+hadoop jar broadcast-join.jar BroadcastJoin \
+    /join-demo/customers/part-r-00000 \
+    /join-demo/orders \
+    /join-demo/out/broadcast
+
+hdfs dfs -cat /join-demo/out/broadcast/part-m-00000 | head -5
+```
 
 ---
 
 ## 6) So sánh nhanh các thuật toán join
-| Thuật toán | Dễ cài đặt | Hiệu năng tổng quát | Yêu cầu dữ liệu đầu vào |
-|---|---|---|---|
-| Reduce-side Join | Cao | Trung bình đến khá | Không yêu cầu đặc biệt |
-| Map-side Join | Trung bình | Cao | Cần sort/partition đồng bộ |
-| Broadcast Join | Trung bình | Cao (khi bảng nhỏ thật sự) | Một bảng phải rất nhỏ |
 
-Khi làm đề tài 6 cho môn học, thứ tự triển khai khuyến nghị:
-1. Làm chắc Reduce-side Join (bắt buộc).
-2. Bổ sung 1 biến thể (Map-side hoặc Broadcast) để tăng chiều sâu so sánh.
+| Thuật toán | File | Shuffle | Reducer | Yêu cầu đặc biệt | Phù hợp khi |
+|---|---|---|---|---|---|
+| **Reduce-side Join** | `ReduceSideJoin.java` | Cao (toàn bộ dữ liệu) | Có | Không | Trường hợp tổng quát |
+| **Broadcast Join** | `BroadcastJoin.java` | Không có | Không | Bảng nhỏ vừa RAM | 1 bảng nhỏ (< vài GB) |
+| **Semi-join** | `SemiJoin.java` | Giảm so với Reduce-side | Có | 2 jobs tuần tự | Bảng lớn, tỉ lệ khớp thấp |
+
+**Ghi chú so sánh thực nghiệm**: chạy 3 thuật toán trên cùng dataset (small/medium/large từ `DataGenerator.java` hoặc UCI), ghi lại thời gian từ stderr/ResourceManager và điền vào báo cáo.
 
 ---
 
 ## 7) Checklist demo thực tế
-- Dữ liệu sạch và có cùng kiểu khóa join.
-- Có test case không match khóa để chứng minh logic đúng.
-- Chạy ít nhất 2 quy mô dữ liệu để có biểu đồ thời gian.
-- Thu thập log thời gian job từ ResourceManager/HistoryServer để đưa vào báo cáo.
+- [ ] Dữ liệu UCI đã được tách bằng `PrepareOnlineRetail.java` (customers + orders).
+- [ ] Có test case không khớp key để chứng minh inner join đúng.
+- [ ] Chạy ít nhất 2 quy mô dữ liệu (small/medium hoặc medium/large từ `DataGenerator.java`).
+- [ ] Thu thập thời gian job từ stderr (mỗi Java file in thời gian chạy) hoặc ResourceManager.
+- [ ] So sánh thời gian 3 thuật toán trên cùng dataset để đưa vào báo cáo.
+- [ ] Kiểm tra số dòng output: 3 thuật toán phải cho cùng số lượng dòng.

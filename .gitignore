@@ -1,0 +1,13 @@
+# UCI Online Retail II dataset (giải nén từ archive.zip sau khi clone)
+data/online_retail_II.csv
+data/*.csv
+
+# Dữ liệu sinh ra bởi DataGenerator và PrepareOnlineRetail
+data/small/
+data/medium/
+data/large/
+data/uci/
+
+# Java compiled files
+*.class
+*.jar
